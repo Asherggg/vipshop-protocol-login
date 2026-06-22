@@ -1,0 +1,68 @@
+# 唯品会验证码登录纯协议链路
+
+本目录放了两套本地实现：
+
+- Node.js：`/Users/guo/Documents/唯品会/nodejs/main.js`，无第三方 npm 依赖。
+- Python：`/Users/guo/Documents/唯品会/python/main.py`，优先使用 `pycryptodome`，没有时会回退调用本机 `openssl`。
+
+## 已还原链路
+
+1. `GET https://passport.vip.com/login?...` 初始化 cookie。
+2. `POST https://passport.vip.com/login/postLogin`
+   - 明文参数：`loginName/password(md5)/remUser/whereFrom/captchaId/captchaTicket/api_key`
+   - `pc_edata`：`AES-128-CBC(PKCS7)`；key 为 `md5(00e5358a4ddd6be5d5212c01b42c4967)`；输出为 `base64(iv + ciphertext)`。
+   - `Authorization`：`OAuth api_sign=sha1(path + sha1(sorted_params_without_api_key) + mars_sid + mars_cid + signSecret)`。
+3. 若返回 `errorCode=1101`，取 `data.captchaFlowData`。
+4. `POST https://captcha-pc.vip.com/getURL` 获取 `qp/ap` 两张图 ID。
+5. `GET https://captcha-pc.vip.com/getImage?...imageId=qp/ap` 下载提示图和点选图。
+6. 把提示图 + 点选图上下拼接，交给云码 `type=30009`，返回坐标后减去提示图高度 `qh`。
+7. `POST https://captcha-pc.vip.com/check`，成功返回 `ticket`。
+8. 带 `captchaId + captchaTicket` 再次请求 `postLogin`。
+9. 若返回 `errorCode=1603`，继续纯协议请求 `https://safe.vip.com/Challenge/v2/getWay`，当前账号返回 `VerifyBoundPhone`，表示进入绑定手机二次验证。
+
+## 运行
+
+```bash
+# Node.js
+YUNMA_TOKEN='你的云码token' \
+node /Users/guo/Documents/唯品会/nodejs/main.js \
+  -u '手机号或用户名' -p '密码' \
+  --save-dir /Users/guo/Documents/唯品会/captures/run-node
+
+# Python
+YUNMA_TOKEN='你的云码token' \
+python3 /Users/guo/Documents/唯品会/python/main.py \
+  -u '手机号或用户名' -p '密码' \
+  --save-dir /Users/guo/Documents/唯品会/captures/run-py
+```
+
+只验证到验证码 ticket，不做第二次登录：
+
+```bash
+--stop-after-ticket
+```
+
+手工给坐标时可绕过云码：
+
+```bash
+--manual-points '132,62|68,61|199,62'
+```
+
+如果二次登录返回 `VerifyBoundPhone`，默认只打印 `getWay` 结果，不自动发短信。需要继续手机验证时：
+
+```bash
+# 发送/重发绑定手机验证码
+--send-defend-code
+
+# 收到短信后提交验证码并回调 passport checkChallengeLogin
+--defend-code '123456'
+```
+
+## 本地验证结果
+
+已用用户提供账号在纯协议下验证：
+
+- Node：`postLogin -> getURL/getImage -> 云码 -> check` 成功拿到 `ticket`；二次 `postLogin` 后返回 `errorCode=1603`，再纯协议调用 `safe.vip.com/Challenge/v2/getWay` 成功返回 `VerifyBoundPhone`。
+- Python：同样成功拿到验证码 `ticket`，并能纯协议读取 `defend getWay`。
+
+说明：图片点选验证码链路已通过；当前账号后续还需要绑定手机验证，这不是图片验证码失败。验证码图片会保存在传入的 `--save-dir` 中，便于复核云码坐标。

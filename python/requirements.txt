@@ -1,0 +1,2 @@
+# Optional but recommended on Windows. main.py falls back to local openssl if this is absent.
+pycryptodome>=3.20.0
