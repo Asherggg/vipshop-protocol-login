@@ -5,6 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const os = require('os');
+const childProcess = require('child_process');
 
 const DEFAULT_LOGIN_URL = 'https://passport.vip.com/login?whereFrom=vipotd&src=https%3A%2F%2Fe.vip.com%2Fmain.html';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
@@ -30,6 +32,10 @@ function parseArgs(argv) {
     else if (a === '--send-defend-code') out.sendDefendCode = true;
     else if (a === '--defend-code') out.defendCode = next();
     else if (a === '--defend-way') out.defendWay = next();
+    else if (a === '--cookie-string') out.cookieString = next();
+    else if (a === '--cookie-file') out.cookieFile = path.resolve(next());
+    else if (a === '--edge-cookies') out.edgeCookies = true;
+    else if (a === '--edge-profile') out.edgeProfile = next();
     else if (a === '--save-dir') out.saveDir = path.resolve(next());
     else if (a === '--stop-after-ticket') out.stopAfterTicket = true;
     else if (a === '--help' || a === '-h') out.help = true;
@@ -50,6 +56,10 @@ Options:
   --yunma-type 30009      默认：把提示图和点选图上下拼接后交给云码任意点选
   --send-defend-code      进入 VerifyBoundPhone 后调用 getData 发送/重发短信验证码
   --defend-code <code>    提交手机验证码 validate，并回调 checkChallengeLogin
+  --edge-cookies         从本机 Microsoft Edge 导入 vip.com 设备指纹 cookie
+  --edge-profile <name>  Edge profile 名称，默认 Profile 1，找不到再尝试 Default
+  --cookie-string <str>  手工导入 Cookie header
+  --cookie-file <path>   从文件导入 Cookie header 或 JSON 对象
 `;
 }
 
@@ -100,8 +110,74 @@ class CookieJar {
       if (i > 0) this.set(first.slice(0, i).trim(), first.slice(i + 1));
     }
   }
+  mergeCookieString(cookieString) {
+    if (!cookieString) return;
+    for (const part of String(cookieString).split(/;\s*/)) {
+      const i = part.indexOf('=');
+      if (i > 0) this.set(part.slice(0, i).trim(), part.slice(i + 1));
+    }
+  }
+  mergeObject(obj) {
+    for (const [k, v] of Object.entries(obj || {})) if (v != null && v !== '') this.set(k, v);
+  }
   header() { return [...this.map.entries()].map(([k, v]) => `${k}=${v}`).join('; '); }
 }
+
+const EDGE_COOKIE_ALLOW = new Set([
+  'mars_pid', 'mars_cid', 'mars_sid', 'visit_id', '_jzqco', 'sfl_d', 'tfs_c', 'pg_session_no',
+  'vip_tracker_source_from', 'vip_sec_fp_vvid', 'vip_sec_fp_smtoken', 'tfs_fp_token',
+  'vip_sec_fp_wtk', 'tfs_fp_timestamp', 'smidV2', 'VIP_QR_FIRST', 'VipCI_te',
+  'fdc_area_id', 'pc_fdc_area_id', 'pc_fdc_source_ip', 'vip_city_code',
+  'vip_province', 'vip_wh', 'vip_ipver', 'vipshop_passport_src',
+]);
+function shouldImportEdgeCookie(name) { return EDGE_COOKIE_ALLOW.has(name) || String(name).startsWith('.thumbcache_'); }
+
+function decryptEdgeCookie(host, value, encryptedHex, password) {
+  if (value) return value;
+  if (!encryptedHex) return '';
+  let enc = Buffer.from(encryptedHex, 'hex');
+  if (enc.subarray(0, 3).toString() === 'v10' || enc.subarray(0, 3).toString() === 'v11') enc = enc.subarray(3);
+  const key = crypto.pbkdf2Sync(Buffer.from(password, 'utf8'), Buffer.from('saltysalt'), 1003, 16, 'sha1');
+  const iv = Buffer.alloc(16, 0x20);
+  const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  let pt = Buffer.concat([decipher.update(enc), decipher.final()]);
+  const hostHash = crypto.createHash('sha256').update(host).digest();
+  if (pt.length > 32 && pt.subarray(0, 32).equals(hostHash)) pt = pt.subarray(32);
+  return pt.toString('utf8');
+}
+
+function loadEdgeVipCookies(profileName) {
+  const base = path.join(os.homedir(), 'Library/Application Support/Microsoft Edge');
+  const profiles = [profileName, 'Profile 1', 'Default'].filter(Boolean);
+  const cookiePath = profiles.map(p => path.join(base, p, 'Cookies')).find(p => fs.existsSync(p)) ||
+    profiles.map(p => path.join(base, p, 'Network', 'Cookies')).find(p => fs.existsSync(p));
+  if (!cookiePath) throw new Error('Microsoft Edge Cookies DB not found');
+  const tmp = path.join(os.tmpdir(), `edge-cookies-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`);
+  fs.copyFileSync(cookiePath, tmp);
+  try {
+    const password = childProcess.execFileSync('security', ['find-generic-password', '-w', '-s', 'Microsoft Edge Safe Storage'], { encoding: 'utf8' }).trim();
+    const sql = "select host_key,name,value,hex(encrypted_value) as encrypted_hex from cookies where host_key like '%vip.com%'";
+    const raw = childProcess.execFileSync('sqlite3', ['-json', tmp, sql], { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 });
+    const rows = JSON.parse(raw || '[]');
+    const out = {};
+    for (const row of rows) {
+      if (!shouldImportEdgeCookie(row.name)) continue;
+      const val = decryptEdgeCookie(row.host_key, row.value, row.encrypted_hex, password);
+      if (val && /^[\x00-\xff]*$/.test(val)) out[row.name] = val;
+    }
+    return out;
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+function loadCookieFile(file) {
+  const text = fs.readFileSync(file, 'utf8').trim();
+  if (!text) return {};
+  if (text[0] === '{') return JSON.parse(text);
+  return Object.fromEntries(text.split(/;\s*/).filter(Boolean).map(p => { const i = p.indexOf('='); return [p.slice(0, i), p.slice(i + 1)]; }));
+}
+
 
 async function fetchWithCookies(url, opts, jar) {
   opts = opts || {};
@@ -119,14 +195,14 @@ function initSyntheticCookies(jar, loginUrl) {
   const ts = nowMs();
   const src = new URL(loginUrl).searchParams.get('src') || '';
   if (src && !jar.get('vipshop_passport_src')) jar.set('vipshop_passport_src', encodeURIComponent(src));
-  jar.set('mars_pid', '0');
-  jar.set('mars_cid', `${ts}_${randHex(16)}`);
-  jar.set('mars_sid', randHex(16));
-  jar.set('visit_id', randHex(16).toUpperCase());
-  jar.set('sfl_d', '0');
-  jar.set('tfs_c', '1');
-  jar.set('pg_session_no', '1');
-  jar.set('vip_tracker_source_from', '');
+  if (!jar.get('mars_pid')) jar.set('mars_pid', '0');
+  if (!jar.get('mars_cid')) jar.set('mars_cid', `${ts}_${randHex(16)}`);
+  if (!jar.get('mars_sid')) jar.set('mars_sid', randHex(16));
+  if (!jar.get('visit_id')) jar.set('visit_id', randHex(16).toUpperCase());
+  if (!jar.get('sfl_d')) jar.set('sfl_d', '0');
+  if (!jar.get('tfs_c')) jar.set('tfs_c', '1');
+  if (!jar.get('pg_session_no')) jar.set('pg_session_no', '1');
+  if (!jar.get('vip_tracker_source_from')) jar.set('vip_tracker_source_from', '');
 }
 
 function fingerprintData(jar) {
@@ -432,6 +508,13 @@ async function main() {
   if (args.help || !args.username || !args.password) { console.log(usage()); process.exit(args.help ? 0 : 2); }
   const jar = new CookieJar();
   await fetchWithCookies(args.loginUrl, { headers: { 'user-agent': UA, referer: 'https://www.google.com/' } }, jar);
+  if (args.edgeCookies) {
+    const edgeCookies = loadEdgeVipCookies(args.edgeProfile);
+    jar.mergeObject(edgeCookies);
+    console.log(`[0] imported ${Object.keys(edgeCookies).length} Edge vip.com cookies`);
+  }
+  if (args.cookieFile) jar.mergeObject(loadCookieFile(args.cookieFile));
+  if (args.cookieString) jar.mergeCookieString(args.cookieString);
   initSyntheticCookies(jar, args.loginUrl);
   console.log('[1] postLogin 获取 captchaFlowData ...');
   const first = await postLogin({ jar, loginUrl: args.loginUrl, username: args.username, password: args.password });

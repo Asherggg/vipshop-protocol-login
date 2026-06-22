@@ -16,9 +16,12 @@ import math
 import os
 import random
 import secrets
+import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -109,6 +112,18 @@ class CookieJar:
                 if k.strip():
                     self.map[k.strip()] = v
 
+    def merge_cookie_string(self, cookie_string: str) -> None:
+        for part in str(cookie_string or "").split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                if k:
+                    self.set(k, v)
+
+    def merge_object(self, obj: dict) -> None:
+        for k, v in (obj or {}).items():
+            if v not in (None, ""):
+                self.set(str(k), str(v))
+
     def header(self) -> str:
         return "; ".join(f"{k}={v}" for k, v in self.map.items())
 
@@ -119,14 +134,22 @@ def init_synthetic_cookies(jar: CookieJar, login_url: str) -> None:
     src = qs.get("src", [""])[0]
     if src and not jar.get("vipshop_passport_src"):
         jar.set("vipshop_passport_src", urllib.parse.quote(src, safe=""))
-    jar.set("mars_pid", "0")
-    jar.set("mars_cid", f"{ts}_{rand_hex(16)}")
-    jar.set("mars_sid", rand_hex(16))
-    jar.set("visit_id", rand_hex(16).upper())
-    jar.set("sfl_d", "0")
-    jar.set("tfs_c", "1")
-    jar.set("pg_session_no", "1")
-    jar.set("vip_tracker_source_from", "")
+    if not jar.get("mars_pid"):
+        jar.set("mars_pid", "0")
+    if not jar.get("mars_cid"):
+        jar.set("mars_cid", f"{ts}_{rand_hex(16)}")
+    if not jar.get("mars_sid"):
+        jar.set("mars_sid", rand_hex(16))
+    if not jar.get("visit_id"):
+        jar.set("visit_id", rand_hex(16).upper())
+    if not jar.get("sfl_d"):
+        jar.set("sfl_d", "0")
+    if not jar.get("tfs_c"):
+        jar.set("tfs_c", "1")
+    if not jar.get("pg_session_no"):
+        jar.set("pg_session_no", "1")
+    if not jar.get("vip_tracker_source_from"):
+        jar.set("vip_tracker_source_from", "")
 
 
 def vip_auth(url: str, params: dict, jar: CookieJar, sign_secret: str = SIGN_SECRET, cid_first: bool = False) -> str:
@@ -158,6 +181,91 @@ class Session:
             raw = resp.read()
             self.jar.update_from_headers(resp.headers)
             return resp.status, raw
+
+EDGE_COOKIE_ALLOW = {
+    "mars_pid", "mars_cid", "mars_sid", "visit_id", "_jzqco", "sfl_d", "tfs_c", "pg_session_no",
+    "vip_tracker_source_from", "vip_sec_fp_vvid", "vip_sec_fp_smtoken", "tfs_fp_token",
+    "vip_sec_fp_wtk", "tfs_fp_timestamp", "smidV2", "VIP_QR_FIRST", "VipCI_te",
+    "fdc_area_id", "pc_fdc_area_id", "pc_fdc_source_ip", "vip_city_code",
+    "vip_province", "vip_wh", "vip_ipver", "vipshop_passport_src",
+}
+
+
+def should_import_edge_cookie(name: str) -> bool:
+    return name in EDGE_COOKIE_ALLOW or name.startswith(".thumbcache_")
+
+
+def decrypt_edge_cookie(host: str, value: str, encrypted_value: bytes, password: str) -> str:
+    if value:
+        return value
+    enc = encrypted_value or b""
+    if enc[:3] in (b"v10", b"v11"):
+        enc = enc[3:]
+    key = hashlib.pbkdf2_hmac("sha1", password.encode(), b"saltysalt", 1003, 16)
+    iv = b" " * 16
+    proc = subprocess.run(
+        ["openssl", "enc", "-aes-128-cbc", "-d", "-K", key.hex(), "-iv", iv.hex(), "-nopad"],
+        input=enc, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    pt = proc.stdout
+    if pt:
+        pad = pt[-1]
+        if 0 < pad <= 16:
+            pt = pt[:-pad]
+    host_hash = hashlib.sha256(host.encode()).digest()
+    if pt.startswith(host_hash):
+        pt = pt[32:]
+    return pt.decode("utf-8", errors="replace")
+
+
+def load_edge_vip_cookies(profile: str | None = None) -> dict[str, str]:
+    base = Path.home() / "Library/Application Support/Microsoft Edge"
+    profiles = [p for p in [profile, "Profile 1", "Default"] if p]
+    cookie_db = None
+    for prof in profiles:
+        for rel in ["Cookies", "Network/Cookies"]:
+            path = base / prof / rel
+            if path.exists():
+                cookie_db = path
+                break
+        if cookie_db:
+            break
+    if not cookie_db:
+        raise RuntimeError("Microsoft Edge Cookies DB not found")
+    password = subprocess.check_output(["security", "find-generic-password", "-w", "-s", "Microsoft Edge Safe Storage"], text=True).strip()
+    tmp = Path(tempfile.gettempdir()) / f"edge-cookies-{os.getpid()}-{secrets.token_hex(4)}.sqlite"
+    shutil.copy2(cookie_db, tmp)
+    out: dict[str, str] = {}
+    try:
+        con = sqlite3.connect(str(tmp))
+        rows = con.execute("select host_key,name,value,encrypted_value from cookies where host_key like '%vip.com%'").fetchall()
+        con.close()
+        for host, name, value, encrypted_value in rows:
+            if not should_import_edge_cookie(name):
+                continue
+            val = decrypt_edge_cookie(host, value, encrypted_value, password)
+            if val and all(ord(ch) <= 255 for ch in val):
+                out[name] = val
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+    return out
+
+
+def load_cookie_file(path: str) -> dict[str, str]:
+    text = Path(path).read_text().strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        return {str(k): str(v) for k, v in json.loads(text).items()}
+    obj = {}
+    for part in text.split(";"):
+        if "=" in part:
+            k, v = part.strip().split("=", 1)
+            obj[k] = v
+    return obj
 
 
 def fingerprint_data(jar: CookieJar) -> dict:
@@ -479,12 +587,24 @@ def main() -> None:
     ap.add_argument("--send-defend-code", action="store_true", help="进入手机二次验证后调用 getData 发送/重发验证码")
     ap.add_argument("--defend-code", help="提交手机验证码 validate，并回调 checkChallengeLogin")
     ap.add_argument("--defend-way", help="默认使用 getWay 返回的第一种方式，例如 VerifyBoundPhone")
+    ap.add_argument("--edge-cookies", action="store_true", help="从本机 Microsoft Edge 导入 vip.com 设备指纹 cookie")
+    ap.add_argument("--edge-profile", help="Edge profile 名称，默认 Profile 1，找不到再尝试 Default")
+    ap.add_argument("--cookie-string", help="手工导入 Cookie header")
+    ap.add_argument("--cookie-file", help="从文件导入 Cookie header 或 JSON 对象")
     ap.add_argument("--save-dir", default=str(Path.cwd() / "captures"))
     ap.add_argument("--stop-after-ticket", action="store_true")
     args = ap.parse_args()
 
     sess = Session()
     sess.request(args.login_url, "GET", None, {"User-Agent": UA, "Referer": "https://www.google.com/"})
+    if args.edge_cookies:
+        edge_cookies = load_edge_vip_cookies(args.edge_profile)
+        sess.jar.merge_object(edge_cookies)
+        print(f"[0] imported {len(edge_cookies)} Edge vip.com cookies")
+    if args.cookie_file:
+        sess.jar.merge_object(load_cookie_file(args.cookie_file))
+    if args.cookie_string:
+        sess.jar.merge_cookie_string(args.cookie_string)
     init_synthetic_cookies(sess.jar, args.login_url)
     print("[1] postLogin 获取 captchaFlowData ...")
     first = post_login(sess, args.login_url, args.username, args.password)

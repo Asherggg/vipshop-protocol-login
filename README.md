@@ -36,6 +36,29 @@ python3 /Users/guo/Documents/唯品会/python/main.py \
   --save-dir /Users/guo/Documents/唯品会/captures/run-py
 ```
 
+使用本机 Microsoft Edge 已有的可信设备指纹 cookie，降低/避免 `1603 VerifyBoundPhone`：
+
+```bash
+# Node.js
+YUNMA_TOKEN='你的云码token' \
+node /Users/guo/Documents/唯品会/nodejs/main.js \
+  -u '手机号或用户名' -p '密码' \
+  --edge-cookies
+
+# Python
+YUNMA_TOKEN='你的云码token' \
+python3 /Users/guo/Documents/唯品会/python/main.py \
+  -u '手机号或用户名' -p '密码' \
+  --edge-cookies
+```
+
+也支持手工导入 cookie：
+
+```bash
+--cookie-string 'mars_cid=...; tfs_fp_token=...; vip_sec_fp_wtk=...'
+--cookie-file /path/to/cookies.txt
+```
+
 只验证到验证码 ticket，不做第二次登录：
 
 ```bash
@@ -62,7 +85,7 @@ python3 /Users/guo/Documents/唯品会/python/main.py \
 
 已用用户提供账号在纯协议下验证：
 
-- Node：`postLogin -> getURL/getImage -> 云码 -> check` 成功拿到 `ticket`；二次 `postLogin` 后返回 `errorCode=1603`，再纯协议调用 `safe.vip.com/Challenge/v2/getWay` 成功返回 `VerifyBoundPhone`。
-- Python：同样成功拿到验证码 `ticket`，并能纯协议读取 `defend getWay`。
+- 不带 Edge 指纹 cookie：Node/Python 均可通过图片点选验证码，但二次 `postLogin` 会返回 `errorCode=1603`，`getWay` 显示 `VerifyBoundPhone`。
+- 带 `--edge-cookies`：Node/Python 均成功绕过 `1603`，二次 `postLogin` 返回 `result=success` 和订单页 `redirectUrl`。
 
-说明：图片点选验证码链路已通过；当前账号后续还需要绑定手机验证，这不是图片验证码失败。验证码图片会保存在传入的 `--save-dir` 中，便于复核云码坐标。
+说明：图片点选验证码链路已通过；`VerifyBoundPhone` 主要由设备可信度触发。导入本机 Edge 的 `vip_sec_fp_* / tfs_fp_token / smidV2 / mars_*` 等可信指纹 cookie 后，当前账号可直接登录成功。验证码图片会保存在传入的 `--save-dir` 中，便于复核云码坐标。
