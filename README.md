@@ -5,6 +5,10 @@
 - Node.js：`/Users/guo/Documents/唯品会/nodejs/main.js`，无第三方 npm 依赖。
 - Python：`/Users/guo/Documents/唯品会/python/main.py`，优先使用 `pycryptodome`，没有时会回退调用本机 `openssl`。
 
+## 详细方案文档
+
+整体思路、接口链路和验证结论见：[`docs/overall-approach.md`](docs/overall-approach.md)。
+
 ## 已还原链路
 
 1. `GET https://passport.vip.com/login?...` 初始化 cookie。
