@@ -5,6 +5,101 @@
 - Node.js：`/Users/guo/Documents/唯品会/nodejs/main.js`，无第三方 npm 依赖。
 - Python：`/Users/guo/Documents/唯品会/python/main.py`，优先使用 `pycryptodome`，没有时会回退调用本机 `openssl`。
 
+
+## 推荐给他人使用的方式
+
+如果把这个私有仓库发给其他人，推荐按下面方式使用。
+
+### 1. 获取仓库
+
+对方需要先有 GitHub 私有仓库访问权限，然后：
+
+```bash
+git clone https://github.com/Asherggg/vipshop-protocol-login.git
+cd vipshop-protocol-login
+```
+
+### 2. 优先使用 Node.js 版本
+
+Node 版本无 npm 第三方依赖，推荐优先使用。要求 Node.js 18+，当前验证环境为 Node.js 24。
+
+```bash
+YUNMA_TOKEN='你的云码token' \
+node nodejs/main.js \
+  -u '账号' -p '密码' \
+  --edge-cookies
+```
+
+如果只想确认图片验证码链路：
+
+```bash
+YUNMA_TOKEN='你的云码token' \
+node nodejs/main.js \
+  -u '账号' -p '密码' \
+  --stop-after-ticket
+```
+
+### 3. Python 版本作为备用
+
+Python 版本尽量使用标准库；AES 加密优先用 `pycryptodome`，没有时回退本机 `openssl`。
+
+```bash
+python3 -m pip install -r python/requirements.txt
+
+YUNMA_TOKEN='你的云码token' \
+python3 python/main.py \
+  -u '账号' -p '密码' \
+  --edge-cookies
+```
+
+### 4. 关于 `--edge-cookies`
+
+`--edge-cookies` 会读取本机 Microsoft Edge 里的唯品会可信设备指纹 cookie，用于降低或避免 `1603 -> VerifyBoundPhone` 手机二次验证。
+
+适用条件：
+
+- 使用者是在 macOS 上运行。
+- 本机 Microsoft Edge 已访问过或登录过唯品会。
+- Keychain 允许读取 `Microsoft Edge Safe Storage`。
+
+如果不是同一台机器，或者没有 Edge，可以手工导入 cookie：
+
+```bash
+node nodejs/main.js \
+  -u '账号' -p '密码' \
+  --cookie-string 'mars_cid=...; mars_sid=...; tfs_fp_token=...; vip_sec_fp_wtk=...'
+```
+
+或放到文件：
+
+```bash
+node nodejs/main.js \
+  -u '账号' -p '密码' \
+  --cookie-file ./local-cookies.txt
+```
+
+`local-cookies.txt` 不要提交到 GitHub。
+
+### 5. 不要写进仓库的内容
+
+以下内容必须只通过环境变量、命令行或本地私有文件传入，不要提交：
+
+- 账号
+- 密码
+- 云码 token
+- 真实 cookie
+- 验证码 ticket
+- 登录后的 redirect token
+- `captures/` 里的抓包和图片
+
+### 6. 推荐交付话术
+
+给别人时可以这样说明：
+
+> 这个仓库是唯品会 PC 登录图片验证码的纯协议实现。优先用 `nodejs/main.js`。云码 token 用 `YUNMA_TOKEN` 环境变量传入。如果登录后触发手机二次验证，先尝试加 `--edge-cookies` 导入本机 Edge 可信设备指纹。不要把账号、密码、token、cookie 文件提交到仓库。
+
+更完整的逆向思路见：[`docs/overall-approach.md`](docs/overall-approach.md)。
+
 ## 详细方案文档
 
 整体思路、接口链路和验证结论见：[`docs/overall-approach.md`](docs/overall-approach.md)。
