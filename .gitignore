@@ -2,6 +2,12 @@
 captures/
 *.png
 
+# local cookie exports / secrets
+local-cookies*.txt
+local-cookies*.json
+edge-*-cookies*.txt
+edge-*-cookies*.json
+
 # Python
 __pycache__/
 *.py[cod]

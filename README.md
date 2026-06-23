@@ -52,15 +52,52 @@ python3 python/main.py \
   --edge-cookies
 ```
 
-### 4. 关于 `--edge-cookies`
+### 4. 关于 Edge 设备指纹 cookie
 
-`--edge-cookies` 会读取本机 Microsoft Edge 里的唯品会可信设备指纹 cookie，用于降低或避免 `1603 -> VerifyBoundPhone` 手机二次验证。
+Edge 里已有的唯品会设备可信/风控指纹 cookie，可用于降低或避免 `1603 -> VerifyBoundPhone` 手机二次验证。
+
+注意：这里只应该复用设备指纹字段，仍然由 `nodejs/main.js` 使用账号密码和验证码 ticket 完成纯协议登录。不要复用完整登录态 cookie。
+
+#### macOS：直接使用 `--edge-cookies`
+
+`--edge-cookies` 会读取本机 Microsoft Edge 里的唯品会可信设备指纹 cookie。
 
 适用条件：
 
 - 使用者是在 macOS 上运行。
 - 本机 Microsoft Edge 已访问过或登录过唯品会。
 - Keychain 允许读取 `Microsoft Edge Safe Storage`。
+
+#### Windows：导出 Edge 设备指纹 cookie 后用 `--cookie-file`
+
+Windows 版 Edge 新版本使用 Chromium `v20` app-bound 加密，离线 DPAPI 解密不可直接复用。推荐让 Edge 自己通过 DevTools Protocol 读取 cookie，再过滤成“设备指纹-only”文件：
+
+```powershell
+# 1) 导出设备指纹 cookie。会临时关闭并重新打开 Edge，以便同一 Profile 开启 CDP。
+node .\tools\export-edge-device-cookies.js `
+  --close-existing-edge `
+  --out .\captures\edge-device-cookies.json
+
+# 2) 继续用 Node 纯协议登录。这里仍然传账号密码，不复用完整登录态。
+$env:YUNMA_TOKEN="你的云码token"
+node .\nodejs\main.js `
+  -u "账号" -p "密码" `
+  --cookie-file .\captures\edge-device-cookies.json
+```
+
+Windows 导出工具只保留这些设备/风控字段：
+
+- `mars_pid` / `mars_cid` / `mars_sid` / `visit_id`
+- `smidV2` / `.thumbcache_*`
+- `vip_sec_fp_vvid` / `vip_sec_fp_smtoken` / `vip_sec_fp_wtk`
+- `tfs_fp_token` / `tfs_fp_timestamp`
+- `_jzqco` / `pg_session_no` / `vipshop_passport_src`
+
+并显式排除完整登录态字段：
+
+- `PASSPORT_ACCESS_TOKEN`
+- `VipUID` / `VipRUID` / `VipRNAME` / `VipLID` / `VipDegree`
+- `user_class` / `JSESSIONID` / `WXK_JSESSIONID`
 
 如果不是同一台机器，或者没有 Edge，可以手工导入 cookie：
 
@@ -96,7 +133,7 @@ node nodejs/main.js \
 
 给别人时可以这样说明：
 
-> 这个仓库是唯品会 PC 登录图片验证码的纯协议实现。优先用 `nodejs/main.js`。云码 token 用 `YUNMA_TOKEN` 环境变量传入。如果登录后触发手机二次验证，先尝试加 `--edge-cookies` 导入本机 Edge 可信设备指纹。不要把账号、密码、token、cookie 文件提交到仓库。
+> 这个仓库是唯品会 PC 登录图片验证码的纯协议实现。优先用 `nodejs/main.js`。云码 token 用 `YUNMA_TOKEN` 环境变量传入。如果登录后触发手机二次验证，macOS 先尝试 `--edge-cookies`；Windows 先用 `tools/export-edge-device-cookies.js` 导出本机 Edge 设备指纹 cookie，再通过 `--cookie-file` 导入。不要把账号、密码、token、cookie 文件提交到仓库。
 
 更完整的逆向思路见：[`docs/overall-approach.md`](docs/overall-approach.md)。
 
@@ -135,7 +172,9 @@ python3 /Users/guo/Documents/唯品会/python/main.py \
   --save-dir /Users/guo/Documents/唯品会/captures/run-py
 ```
 
-使用本机 Microsoft Edge 已有的可信设备指纹 cookie，降低/避免 `1603 VerifyBoundPhone`：
+使用本机 Microsoft Edge 已有的可信设备指纹 cookie，降低/避免 `1603 VerifyBoundPhone`。
+
+macOS 可以直接使用 `--edge-cookies`：
 
 ```bash
 # Node.js
@@ -149,6 +188,19 @@ YUNMA_TOKEN='你的云码token' \
 python3 /Users/guo/Documents/唯品会/python/main.py \
   -u '手机号或用户名' -p '密码' \
   --edge-cookies
+```
+
+Windows 推荐先导出设备指纹-only cookie，再通过 `--cookie-file` 导入：
+
+```powershell
+node .\tools\export-edge-device-cookies.js `
+  --close-existing-edge `
+  --out .\captures\edge-device-cookies.json
+
+$env:YUNMA_TOKEN="你的云码token"
+node .\nodejs\main.js `
+  -u "手机号或用户名" -p "密码" `
+  --cookie-file .\captures\edge-device-cookies.json
 ```
 
 也支持手工导入 cookie：
@@ -186,5 +238,6 @@ python3 /Users/guo/Documents/唯品会/python/main.py \
 
 - 不带 Edge 指纹 cookie：Node/Python 均可通过图片点选验证码，但二次 `postLogin` 会返回 `errorCode=1603`，`getWay` 显示 `VerifyBoundPhone`。
 - 带 `--edge-cookies`：Node/Python 均成功绕过 `1603`，二次 `postLogin` 返回 `result=success` 和订单页 `redirectUrl`。
+- Windows 下使用 `tools/export-edge-device-cookies.js` 导出的 device-only cookie（不包含 `PASSPORT_ACCESS_TOKEN`、`VipUID` 等完整登录态字段）后，Node 纯协议登录成功绕过 `1603`，二次 `postLogin` 返回 `result=success`。
 
 说明：图片点选验证码链路已通过；`VerifyBoundPhone` 主要由设备可信度触发。导入本机 Edge 的 `vip_sec_fp_* / tfs_fp_token / smidV2 / mars_*` 等可信指纹 cookie 后，当前账号可直接登录成功。验证码图片会保存在传入的 `--save-dir` 中，便于复核云码坐标。
