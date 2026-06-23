@@ -190,10 +190,21 @@ GET https://captcha-pc.vip.com/getImage?v=1&captchaType=7&imageId=<imageId>
 
 ### 5.3 云码识别
 
-脚本把 `qp` 和 `ap` 上下拼接，提交给云码：
+脚本默认使用云码客服建议的唯品会双图模式：`type=30026`。
 
 ```text
-POST http://api.jfbym.com/api/YmServer/customApi
+POST https://api.jfbym.com/api/YmServer/customApi
+```
+
+提交 payload：
+
+```json
+{
+  "token": "<YUNMA_TOKEN>",
+  "type": "30026",
+  "image": "<qp 提示图 base64>",
+  "image2": "<ap 点选原图 base64>"
+}
 ```
 
 云码 token 不写入代码，运行时通过：
@@ -203,7 +214,9 @@ YUNMA_TOKEN='...' node nodejs/main.js ...
 YUNMA_TOKEN='...' python3 python/main.py ...
 ```
 
-云码返回坐标是拼接图坐标，需要把 y 坐标减去 `qh`：
+`30026` 返回坐标按点选原图 `ap` 坐标直接使用，不再减 `qh`。
+
+兼容旧方案：如果手工传 `--yunma-type 30009`，脚本会继续把 `qp + ap` 上下拼接成 `combined_*.png`，此时云码返回坐标是拼接图坐标，需要把 y 坐标减去 `qh`：
 
 ```text
 real_y = yunma_y - qh
@@ -420,7 +433,7 @@ node nodejs/main.js -u '<username>' -p '<password>' [options]
 --manual-points          手工输入点选坐标，例如 132,62|68,61|199,62
 --save-dir               保存验证码图片
 --yunma-token            云码 token，也可用 YUNMA_TOKEN 环境变量
---yunma-type             云码识别类型，默认 30009
+--yunma-type             云码识别类型，默认 30026；传 30009 可回退旧拼接图方案
 --send-defend-code       发送/重发手机验证码
 --defend-code            提交手机验证码
 --edge-cookies           导入本机 Edge 设备指纹 cookie

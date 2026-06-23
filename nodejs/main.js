@@ -17,9 +17,10 @@ const SIGN_SECRET = 'ea6f62dad8ee40638832f3bd125f1a37';
 const WAP_API_KEY = '8cec5243ade04ed3a02c5972bcda0d3f';
 const WAP_SIGN_SECRET = 'd97f3d38280d4c64a55c48a8f589907a';
 const BOOTSTRAP_VERSION = 'vsc-3025eccc.js';
+const DEFAULT_YUNMA_TYPE = '30026';
 
 function parseArgs(argv) {
-  const out = { loginUrl: DEFAULT_LOGIN_URL, saveDir: path.resolve(process.cwd(), 'captures'), yunmaType: '30009' };
+  const out = { loginUrl: DEFAULT_LOGIN_URL, saveDir: path.resolve(process.cwd(), 'captures'), yunmaType: DEFAULT_YUNMA_TYPE };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -52,8 +53,8 @@ function usage() {
 
 Options:
   --stop-after-ticket     只跑到验证码 check 成功并输出 ticket，不做第二次登录
-  --save-dir <dir>        保存 q/a/combined 验证码图片，默认 ./captures
-  --yunma-type 30009      默认：把提示图和点选图上下拼接后交给云码任意点选
+  --save-dir <dir>        保存 q/a 验证码图片，默认 ./captures；兼容 30009 时也保存 combined
+  --yunma-type 30026      默认：云码唯品会双图点选；传 30009 可回退到旧拼接图方案
   --send-defend-code      进入 VerifyBoundPhone 后调用 getData 发送/重发短信验证码
   --defend-code <code>    提交手机验证码 validate，并回调 checkChallengeLogin
   --edge-cookies         从本机 Microsoft Edge 导入 vip.com 设备指纹 cookie
@@ -372,10 +373,29 @@ function parsePoints(s) {
   });
 }
 
-async function yunmaSolve({ token, imagePath, type = '30009' }) {
+function usesDualYunmaImages(type) {
+  return String(type) === '30026';
+}
+
+function buildYunmaPayload({ token, imagePath, type = DEFAULT_YUNMA_TYPE, image2Path }) {
   if (!token) throw new Error('missing YUNMA_TOKEN or --yunma-token');
-  const payload = { token, type, image: fs.readFileSync(imagePath).toString('base64') };
-  const res = await fetch('http://api.jfbym.com/api/YmServer/customApi', {
+  const payload = { token, type: String(type), image: fs.readFileSync(imagePath).toString('base64') };
+  if (usesDualYunmaImages(type)) {
+    if (!image2Path) throw new Error('yunma type 30026 requires image2Path');
+    payload.image2 = fs.readFileSync(image2Path).toString('base64');
+  }
+  return payload;
+}
+
+function adjustYunmaPoints(rawPoints, { type = DEFAULT_YUNMA_TYPE, offsetY = 0 } = {}) {
+  const points = rawPoints.slice(0, 3);
+  if (usesDualYunmaImages(type)) return points;
+  return points.map(([x, y]) => [x, Math.max(0, y - offsetY)]);
+}
+
+async function yunmaSolve({ token, imagePath, image2Path, type = DEFAULT_YUNMA_TYPE }) {
+  const payload = buildYunmaPayload({ token, type, imagePath, image2Path });
+  const res = await fetch('https://api.jfbym.com/api/YmServer/customApi', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
   });
   const text = await res.text();
@@ -461,13 +481,18 @@ async function solveCaptcha({ jar, flow, saveDir, yunmaToken, yunmaType, manualP
   await downloadCaptchaImage(jar, flow.captchaType, info.qp, qPath);
   await downloadCaptchaImage(jar, flow.captchaType, info.ap, aPath);
   let points;
+  let combined;
   if (manualPoints) points = parsePoints(manualPoints);
   else {
-    const combined = path.join(saveDir, `combined_${Date.now()}.png`);
-    stackPng(qPath, aPath, combined);
-    const rawPoints = await yunmaSolve({ token: yunmaToken, imagePath: combined, type: yunmaType });
-    const offsetY = Number(info.qh || 0);
-    points = rawPoints.map(([x, y]) => [x, Math.max(0, y - offsetY)]).slice(0, 3);
+    let rawPoints;
+    if (usesDualYunmaImages(yunmaType)) {
+      rawPoints = await yunmaSolve({ token: yunmaToken, imagePath: qPath, image2Path: aPath, type: yunmaType });
+    } else {
+      combined = path.join(saveDir, `combined_${Date.now()}.png`);
+      stackPng(qPath, aPath, combined);
+      rawPoints = await yunmaSolve({ token: yunmaToken, imagePath: combined, type: yunmaType });
+    }
+    points = adjustYunmaPoints(rawPoints, { type: yunmaType, offsetY: Number(info.qh || 0) });
   }
   if (points.length < 3) throw new Error(`need 3 points, got ${JSON.stringify(points)}`);
   const flat = points.slice(0, 3).flat().map(v => String(Math.round(v)));
@@ -499,8 +524,10 @@ async function solveCaptcha({ jar, flow, saveDir, yunmaToken, yunmaType, manualP
     body: encodeForm(body),
   }, jar);
   const json = JSON.parse(await res.text());
-  if (json.code !== 0) throw new Error(`captcha check failed: ${JSON.stringify(json)}; points=${JSON.stringify(points)}; images=${qPath},${aPath}`);
-  return { ticket: json.data.ticket, points, images: { qPath, aPath } };
+  const images = { qPath, aPath };
+  if (combined) images.combined = combined;
+  if (json.code !== 0) throw new Error(`captcha check failed: ${JSON.stringify(json)}; points=${JSON.stringify(points)}; images=${JSON.stringify(images)}`);
+  return { ticket: json.data.ticket, points, images };
 }
 
 async function main() {
@@ -544,4 +571,15 @@ async function main() {
   }
 }
 
-main().catch(err => { console.error('[ERROR]', err && err.stack || err); process.exit(1); });
+if (require.main === module) {
+  main().catch(err => { console.error('[ERROR]', err && err.stack || err); process.exit(1); });
+}
+
+module.exports = {
+  DEFAULT_YUNMA_TYPE,
+  parseArgs,
+  parsePoints,
+  buildYunmaPayload,
+  adjustYunmaPoints,
+  usesDualYunmaImages,
+};

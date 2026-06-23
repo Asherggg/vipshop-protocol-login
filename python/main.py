@@ -37,6 +37,7 @@ SIGN_SECRET = "ea6f62dad8ee40638832f3bd125f1a37"
 WAP_API_KEY = "8cec5243ade04ed3a02c5972bcda0d3f"
 WAP_SIGN_SECRET = "d97f3d38280d4c64a55c48a8f589907a"
 BOOTSTRAP_VERSION = "vsc-3025eccc.js"
+DEFAULT_YUNMA_TYPE = "30026"
 
 
 def md5_hex(s: str) -> str:
@@ -440,10 +441,32 @@ def parse_points(s: str) -> list[list[int]]:
     return out
 
 
-def yunma_solve(token: str, image_path: Path, typ: str = "30009") -> list[list[int]]:
-    payload = {"token": token, "type": typ, "image": base64.b64encode(image_path.read_bytes()).decode()}
+def uses_dual_yunma_images(typ: str) -> bool:
+    return str(typ) == "30026"
+
+
+def build_yunma_payload(token: str, image_path: Path, typ: str = DEFAULT_YUNMA_TYPE, image2_path: Path | None = None) -> dict:
+    if not token:
+        raise RuntimeError("missing YUNMA_TOKEN or --yunma-token")
+    payload = {"token": token, "type": str(typ), "image": base64.b64encode(image_path.read_bytes()).decode()}
+    if uses_dual_yunma_images(typ):
+        if image2_path is None:
+            raise RuntimeError("yunma type 30026 requires image2_path")
+        payload["image2"] = base64.b64encode(image2_path.read_bytes()).decode()
+    return payload
+
+
+def adjust_yunma_points(raw_points: list[list[int]], typ: str = DEFAULT_YUNMA_TYPE, offset_y: int = 0) -> list[list[int]]:
+    points = raw_points[:3]
+    if uses_dual_yunma_images(typ):
+        return points
+    return [[x, max(0, y - offset_y)] for x, y in points]
+
+
+def yunma_solve(token: str, image_path: Path, typ: str = DEFAULT_YUNMA_TYPE, image2_path: Path | None = None) -> list[list[int]]:
+    payload = build_yunma_payload(token, image_path, typ, image2_path)
     req = urllib.request.Request(
-        "http://api.jfbym.com/api/YmServer/customApi",
+        "https://api.jfbym.com/api/YmServer/customApi",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -565,11 +588,14 @@ def solve_captcha(sess: Session, flow: dict, save_dir: Path, yunma_token: str | 
     else:
         if not yunma_token:
             raise RuntimeError("missing YUNMA_TOKEN or --yunma-token")
-        combined = save_dir / f"combined_{ts}.png"
-        stack_png(q_path, a_path, combined)
-        raw_points = yunma_solve(yunma_token, combined, yunma_type)
+        if uses_dual_yunma_images(yunma_type):
+            raw_points = yunma_solve(yunma_token, q_path, yunma_type, a_path)
+        else:
+            combined = save_dir / f"combined_{ts}.png"
+            stack_png(q_path, a_path, combined)
+            raw_points = yunma_solve(yunma_token, combined, yunma_type)
         offset_y = int(float(info.get("qh") or 0))
-        points = [[x, max(0, y - offset_y)] for x, y in raw_points[:3]]
+        points = adjust_yunma_points(raw_points, yunma_type, offset_y)
     if len(points) < 3:
         raise RuntimeError(f"need 3 points, got {points}")
     js = check_captcha(sess, flow, template_id, points)
@@ -582,7 +608,7 @@ def main() -> None:
     ap.add_argument("-p", "--password", required=True)
     ap.add_argument("--login-url", default=LOGIN_URL)
     ap.add_argument("--yunma-token", default=os.getenv("YUNMA_TOKEN"))
-    ap.add_argument("--yunma-type", default="30009")
+    ap.add_argument("--yunma-type", default=DEFAULT_YUNMA_TYPE)
     ap.add_argument("--manual-points", help="例如: 132,62|68,61|199,62")
     ap.add_argument("--send-defend-code", action="store_true", help="进入手机二次验证后调用 getData 发送/重发验证码")
     ap.add_argument("--defend-code", help="提交手机验证码 validate，并回调 checkChallengeLogin")

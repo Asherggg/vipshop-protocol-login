@@ -151,7 +151,7 @@ node nodejs/main.js \
 3. 若返回 `errorCode=1101`，取 `data.captchaFlowData`。
 4. `POST https://captcha-pc.vip.com/getURL` 获取 `qp/ap` 两张图 ID。
 5. `GET https://captcha-pc.vip.com/getImage?...imageId=qp/ap` 下载提示图和点选图。
-6. 把提示图 + 点选图上下拼接，交给云码 `type=30009`，返回坐标后减去提示图高度 `qh`。
+6. 默认把提示图 `qp` 作为 `image`、点选原图 `ap` 作为 `image2`，交给云码 `type=30026`；云码返回坐标直接按原图坐标提交。旧版 `type=30009` 仍可回退为上下拼接图，并把返回 y 坐标减去提示图高度 `qh`。
 7. `POST https://captcha-pc.vip.com/check`，成功返回 `ticket`。
 8. 带 `captchaId + captchaTicket` 再次请求 `postLogin`。
 9. 若返回 `errorCode=1603`，继续纯协议请求 `https://safe.vip.com/Challenge/v2/getWay`，当前账号返回 `VerifyBoundPhone`，表示进入绑定手机二次验证。
