@@ -30,6 +30,8 @@ node nodejs/main.js \
   --edge-cookies
 ```
 
+Node.js 版本会识别唯品会滑块验证码，并默认使用云码类型 `22222`；需要覆盖时可传 `--yunma-slider-type`。这项支持仅加在 Node.js 实现中。
+
 如果只想确认图片验证码链路：
 
 ```bash
