@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const os = require('os');
 const childProcess = require('child_process');
+const { SLIDER_YUNMA_TYPE, isSliderCaptcha, imageDimensions, sliderSolution } = require('./captcha-slider');
 
 const DEFAULT_LOGIN_URL = 'https://passport.vip.com/login?whereFrom=vipotd&src=https%3A%2F%2Fe.vip.com%2Fmain.html';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
@@ -20,7 +21,7 @@ const BOOTSTRAP_VERSION = 'vsc-3025eccc.js';
 const DEFAULT_YUNMA_TYPE = '30026';
 
 function parseArgs(argv) {
-  const out = { loginUrl: DEFAULT_LOGIN_URL, saveDir: path.resolve(process.cwd(), 'captures'), yunmaType: DEFAULT_YUNMA_TYPE };
+  const out = { loginUrl: DEFAULT_LOGIN_URL, saveDir: path.resolve(process.cwd(), 'captures'), yunmaType: DEFAULT_YUNMA_TYPE, yunmaSliderType: SLIDER_YUNMA_TYPE };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -29,6 +30,7 @@ function parseArgs(argv) {
     else if (a === '--login-url') out.loginUrl = next();
     else if (a === '--yunma-token') out.yunmaToken = next();
     else if (a === '--yunma-type') out.yunmaType = next();
+    else if (a === '--yunma-slider-type') out.yunmaSliderType = next();
     else if (a === '--manual-points') out.manualPoints = next();
     else if (a === '--send-defend-code') out.sendDefendCode = true;
     else if (a === '--defend-code') out.defendCode = next();
@@ -55,6 +57,7 @@ Options:
   --stop-after-ticket     只跑到验证码 check 成功并输出 ticket，不做第二次登录
   --save-dir <dir>        保存 q/a 验证码图片，默认 ./captures；兼容 30009 时也保存 combined
   --yunma-type 30026      默认：云码唯品会双图点选；传 30009 可回退到旧拼接图方案
+  --yunma-slider-type 22222  滑块验证码识别类型
   --send-defend-code      进入 VerifyBoundPhone 后调用 getData 发送/重发短信验证码
   --defend-code <code>    提交手机验证码 validate，并回调 checkChallengeLogin
   --edge-cookies         从本机 Microsoft Edge 导入 vip.com 设备指纹 cookie
@@ -406,6 +409,20 @@ async function yunmaSolve({ token, imagePath, image2Path, type = DEFAULT_YUNMA_T
   return parsePoints(coordStr);
 }
 
+async function yunmaRecognize({ token, imagePath, type = SLIDER_YUNMA_TYPE, extra = 'true' }) {
+  if (!token) throw new Error('missing YUNMA_TOKEN or --yunma-token');
+  const payload = { token, type: String(type), image: fs.readFileSync(imagePath).toString('base64') };
+  if (extra != null) payload.extra = String(extra);
+  const res = await fetch('https://api.jfbym.com/api/YmServer/customApi', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  let json;
+  try { json = JSON.parse(text); } catch { throw new Error(`yunma non-json: ${text}`); }
+  if (json.code !== 10000) throw new Error(`yunma failed: ${text}`);
+  return json.data && (json.data.data || json.data.code || json.data);
+}
+
 
 function defendBaseBody(redirectUrl, way) {
   const u = new URL(redirectUrl);
@@ -473,32 +490,58 @@ async function checkChallengeLogin(jar, redirectUrl, challengeToken) {
   catch { return { status: res.status, raw: text, url: cb.toString() }; }
 }
 
-async function solveCaptcha({ jar, flow, saveDir, yunmaToken, yunmaType, manualPoints }) {
+async function solveCaptcha({ jar, flow, saveDir, yunmaToken, yunmaType, yunmaSliderType = SLIDER_YUNMA_TYPE, manualPoints }) {
   fs.mkdirSync(saveDir, { recursive: true });
   const { templateId, info } = await captchaGetURL(jar, flow);
-  const qPath = path.join(saveDir, `q_${Date.now()}.png`);
-  const aPath = path.join(saveDir, `a_${Date.now()}.png`);
-  await downloadCaptchaImage(jar, flow.captchaType, info.qp, qPath);
-  await downloadCaptchaImage(jar, flow.captchaType, info.ap, aPath);
-  let points;
-  let combined;
-  if (manualPoints) points = parsePoints(manualPoints);
-  else {
-    let rawPoints;
-    if (usesDualYunmaImages(yunmaType)) {
-      rawPoints = await yunmaSolve({ token: yunmaToken, imagePath: qPath, image2Path: aPath, type: yunmaType });
-    } else {
-      combined = path.join(saveDir, `combined_${Date.now()}.png`);
-      stackPng(qPath, aPath, combined);
-      rawPoints = await yunmaSolve({ token: yunmaToken, imagePath: combined, type: yunmaType });
-    }
-    points = adjustYunmaPoints(rawPoints, { type: yunmaType, offsetY: Number(info.qh || 0) });
-  }
-  if (points.length < 3) throw new Error(`need 3 points, got ${JSON.stringify(points)}`);
-  const flat = points.slice(0, 3).flat().map(v => String(Math.round(v)));
+  const stamp = `${Date.now()}-${randHex(3)}`;
+  const slider = isSliderCaptcha(flow, info);
   const data = fingerprintData(jar);
-  data.points = flat;
-  data.antiCacheTime = secretTimePoint(flat.join(''));
+  let points;
+  let solution;
+  let images;
+  if (slider) {
+    if (manualPoints) throw new Error('--manual-points is only supported for click captchas');
+    const pieceTempPath = path.join(saveDir, `piece_${stamp}.img`);
+    const backgroundTempPath = path.join(saveDir, `background_${stamp}.img`);
+    const pieceBuffer = await downloadCaptchaImage(jar, flow.captchaType, info.qp, pieceTempPath);
+    const backgroundBuffer = await downloadCaptchaImage(jar, flow.captchaType, info.bp, backgroundTempPath);
+    const piece = imageDimensions(pieceBuffer);
+    const background = imageDimensions(backgroundBuffer);
+    const piecePath = pieceTempPath.replace(/\.img$/, piece.format === 'jpeg' ? '.jpg' : '.png');
+    const backgroundPath = backgroundTempPath.replace(/\.img$/, background.format === 'jpeg' ? '.jpg' : '.png');
+    fs.renameSync(pieceTempPath, piecePath);
+    fs.renameSync(backgroundTempPath, backgroundPath);
+    images = { piecePath, backgroundPath };
+    const recognizedX = await yunmaRecognize({
+      token: yunmaToken, imagePath: backgroundPath, type: yunmaSliderType, extra: 'true',
+    });
+    solution = sliderSolution({ recognizedX, background, piece, info });
+    data.slidePercent = solution.slidePercent;
+  } else {
+    const qPath = path.join(saveDir, `q_${stamp}.png`);
+    const aPath = path.join(saveDir, `a_${stamp}.png`);
+    await downloadCaptchaImage(jar, flow.captchaType, info.qp, qPath);
+    await downloadCaptchaImage(jar, flow.captchaType, info.ap, aPath);
+    let combined;
+    if (manualPoints) points = parsePoints(manualPoints);
+    else {
+      let rawPoints;
+      if (usesDualYunmaImages(yunmaType)) {
+        rawPoints = await yunmaSolve({ token: yunmaToken, imagePath: qPath, image2Path: aPath, type: yunmaType });
+      } else {
+        combined = path.join(saveDir, `combined_${stamp}.png`);
+        stackPng(qPath, aPath, combined);
+        rawPoints = await yunmaSolve({ token: yunmaToken, imagePath: combined, type: yunmaType });
+      }
+      points = adjustYunmaPoints(rawPoints, { type: yunmaType, offsetY: Number(info.qh || 0) });
+    }
+    if (points.length < 3) throw new Error(`need 3 points, got ${JSON.stringify(points)}`);
+    const flat = points.slice(0, 3).flat().map(v => String(Math.round(v)));
+    data.points = flat;
+    data.antiCacheTime = secretTimePoint(flat.join(''));
+    images = { qPath, aPath };
+    if (combined) images.combined = combined;
+  }
   const body = {
     v: 1,
     source: 0,
@@ -524,10 +567,8 @@ async function solveCaptcha({ jar, flow, saveDir, yunmaToken, yunmaType, manualP
     body: encodeForm(body),
   }, jar);
   const json = JSON.parse(await res.text());
-  const images = { qPath, aPath };
-  if (combined) images.combined = combined;
-  if (json.code !== 0) throw new Error(`captcha check failed: ${JSON.stringify(json)}; points=${JSON.stringify(points)}; images=${JSON.stringify(images)}`);
-  return { ticket: json.data.ticket, points, images };
+  if (json.code !== 0 || (slider && !json.data?.ticket)) throw new Error(`captcha check failed: ${JSON.stringify(json)}; points=${JSON.stringify(points)}; images=${JSON.stringify(images)}`);
+  return { ticket: json.data.ticket, points, solution, images, kind: slider ? 'slider' : 'click' };
 }
 
 async function main() {
@@ -549,8 +590,8 @@ async function main() {
   const flow = first?.data?.captchaFlowData;
   if (!flow) return;
   console.log('[2] getURL/getImage/check 验证码 ...');
-  const solved = await solveCaptcha({ jar, flow, saveDir: args.saveDir, yunmaToken: args.yunmaToken, yunmaType: args.yunmaType, manualPoints: args.manualPoints });
-  console.log('[captcha passed]', { points: solved.points, ticket: solved.ticket.slice(0, 48) + '...', images: solved.images });
+  const solved = await solveCaptcha({ jar, flow, saveDir: args.saveDir, yunmaToken: args.yunmaToken, yunmaType: args.yunmaType, yunmaSliderType: args.yunmaSliderType, manualPoints: args.manualPoints });
+  console.log('[captcha passed]', { kind: solved.kind, points: solved.points, slidePercent: solved.solution?.slidePercent, ticket: solved.ticket.slice(0, 48) + '...', images: solved.images });
   if (args.stopAfterTicket) return;
   console.log('[3] 带 captchaTicket 再次 postLogin ...');
   const second = await postLogin({ jar, loginUrl: args.loginUrl, username: args.username, password: args.password, captchaId: flow.captchaId, captchaTicket: solved.ticket });
@@ -577,9 +618,14 @@ if (require.main === module) {
 
 module.exports = {
   DEFAULT_YUNMA_TYPE,
+  SLIDER_YUNMA_TYPE,
   parseArgs,
   parsePoints,
   buildYunmaPayload,
   adjustYunmaPoints,
   usesDualYunmaImages,
+  isSliderCaptcha,
+  imageDimensions,
+  sliderSolution,
+  solveCaptcha,
 };
